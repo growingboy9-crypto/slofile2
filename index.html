@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
+  />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>Slow-Mo GO! High-FPS Auto Saver</title>
+  <style>
+    body {
+      margin: 0;
+      background: #000;
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif;
+      overflow: hidden;
+    }
+    #vid {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      object-fit: cover;
+      background: #000;
+    }
+    #status {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 150;
+      background: rgba(0,0,0,0.65);
+      color: #fff;
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      line-height: 1.35;
+      max-width: calc(100vw - 20px);
+      white-space: pre-wrap;
+      user-select: none;
+    }
+    #msg {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      font-size: 44px;
+      font-weight: 900;
+      text-align: center;
+      color: #0f0;
+      background: rgba(0,0,0,0.75);
+      padding: 26px 42px;
+      border-radius: 22px;
+      z-index: 10;
+      display: none;
+      user-select: none;
+    }
+    #msg small {
+      font-size: 18px;
+      font-weight: 650;
+      opacity: 0.85;
+      display: block;
+      margin-top: 10px;
+      line-height: 1.35;
+    }
+    #msg .big {
+      font-size: 120px;
+      line-height: 1;
+      display: block;
+    }
+
+    #startBtn {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      font-size: 30px;
+      padding: 22px 38px;
+      background: #0f0;
+      color: #000;
+      border: none;
+      border-radius: 18px;
+      font-weight: 900;
+      z-index: 20;
+    }
+
+    #actionArea {
+      position: fixed;
+      bottom: 18px;
+      left: 0;
+      right: 0;
+      text-align: center;
+      z-index: 100;
+      display: none;
+    }
+    #recordBtn, #stopBtn {
+      font-size: 18px;
+      padding: 14px 22px;
+      margin: 6px;
+      border-radius: 12px;
+      border: none;
+      font-weight: 900;
+    }
+    #recordBtn {
+      background: rgba(0, 255, 0, 0.9);
+      color: #000;
+    }
+    #stopBtn {
+      background: rgba(255, 0, 0, 0.9);
+      color: #fff;
+    }
+
+    #debug {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      background: rgba(0,0,0,0.92);
+      color: #ff0;
+      font-size: 13px;
+      padding: 10px 12px;
+      max-height: 26vh;
+      overflow: auto;
+      z-index: 200;
+      white-space: pre-wrap;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <video id="vid" playsinline muted autoplay></video>
+  <div id="status">Idle</div>
+
+  <button id="startBtn">START CAMERA</button>
+  <div id="msg"></div>
+
+  <div id="actionArea">
+    <button id="recordBtn" title="Manual start (fallback if voice not supported)">RECORD</button>
+    <button id="stopBtn">STOP PROGRAM</button>
+  </div>
+
+  <div id="debug"></div>
+
+<script>
+(() => {
+  const V = document.getElementById('vid');
+  const msgEl = document.getElementById('msg');
+  const statusEl = document.getElementById('status');
+  const debugEl = document.getElementById('debug');
+  const startBtn = document.getElementById('startBtn');
+  const actionAreaEl = document.getElementById('actionArea');
+  const recordBtn = document.getElementById('recordBtn');
+  const stopBtn = document.getElementById('stopBtn');
+
+  let stream = null;
+  let recorder = null;
+  let chunks = [];
+  let audioCtx = null;
+
+  let supportedMimeType = null;
+  let recordingCount = 0;
+
+  let actual = { fps: 0, w: 0, h: 0 };
+  let chosenAttempt = null;
+
+  let recognition = null;
+  let listeningArmed = false;
+  let stopped = false;
+
+  // --- Debug toggle: triple tap anywhere ---
+  let tapCount = 0;
+  let tapTimer = null;
+  document.body.addEventListener('touchstart', () => {
+    tapCount++;
+    clearTimeout(tapTimer);
+    tapTimer = setTimeout(() => (tapCount = 0), 400);
+    if (tapCount >= 3) {
+      debugEl.style.display = (debugEl.style.display === 'none' ? 'block' : 'none');
+      tapCount = 0;
+    }
+  }, { passive: true });
+
+  function log(line) {
+    debugEl.textContent += line + "\n";
+    debugEl.scrollTop = debugEl.scrollHeight;
+  }
+
+  function setStatus(lines) {
+    statusEl.textContent = Array.isArray(lines) ? lines.join("\n") : String(lines);
+  }
+
+  function showMsg(html, show = true) {
+    msgEl.innerHTML = html;
+    msgEl.style.display = show ? 'block' : 'none';
+  }
+
+  function ensureAudio() {
+    if (audioCtx) return;
+    try {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      log('AudioContext OK');
+    } catch (e) {
+      log('AudioContext error: ' + e);
+    }
+  }
+
+  async function resumeAudioIfNeeded() {
+    if (!audioCtx) return;
+    if (audioCtx.state === 'suspended') {
+      try { await audioCtx.resume(); } catch {}
+    }
+  }
+
+  function beep(freq = 880, durationSec = 0.12, gainVal = 0.35) {
+    if (!audioCtx) return;
+    try {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = freq;
+
+      gain.gain.value = gainVal;
+      osc.connect(gain);
+      gain.connect(audioCtx.destination);
+
+      const now = audioCtx.currentTime;
+      osc.start(now);
+      gain.gain.setValueAtTime(gainVal, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + durationSec);
+      osc.stop(now + durationSec);
+    } catch {}
+  }
+
+  function pickSupportedMimeType() {
+    const types = [
+      'video/mp4; codecs="avc1.42E01E, mp4a.40.2"',
+      'video/mp4',
+      'video/webm; codecs="vp9, opus"',
+      'video/webm; codecs="vp8, opus"',
+      'video/webm'
+    ];
+
+    supportedMimeType = null;
+    if (!window.MediaRecorder) {
+      log('MediaRecorder not available.');
+      return;
+    }
+    for (const t of types) {
+      if (MediaRecorder.isTypeSupported(t)) { supportedMimeType = t; break; }
+    }
+    log('mimeType: ' + (supportedMimeType || 'default'));
+  }
+
+  function getTrackInfo(s) {
+    const track = s.getVideoTracks()[0];
+    const settings = track?.getSettings ? track.getSettings() : {};
+    const fps = Math.round(settings.frameRate || 0);
+    const w = Math.round(settings.width || 0);
+    const h = Math.round(settings.height || 0);
+    return { track, settings, fps, w, h };
+  }
+
+  function formatAttempt(a) {
+    const fr = a?.video?.frameRate;
+    const frStr = fr ? JSON.stringify(fr) : 'none';
+    const w = a?.video?.width ? JSON.stringify(a.video.width) : 'none';
+    const h = a?.video?.height ? JSON.stringify(a.video.height) : 'none';
+    return `${a.label}\nreq frameRate=${frStr} width=${w} height=${h} audio=${a.audio}`;
+  }
+
+  async function tryGetUserMediaAttempt(attempt) {
+    if (stopped) throw new Error('stopped');
+
+    setStatus([
+      'Requesting camera…',
+      attempt.label,
+      `Requested: ${attempt.reqText}`,
+    ]);
+
+    log('---');
+    log('Attempt: ' + attempt.label);
+    log('Constraints: ' + JSON.stringify(attempt, null, 2));
+
+    const s = await navigator.mediaDevices.getUserMedia({
+      video: attempt.video,
+      // IMPORTANT: keep audio OFF to improve odds of high-FPS capture; beeps are WebAudio;
+      // SpeechRecognition uses mic permission separately anyway.
+      audio: attempt.audio
+    });
+
+    const info = getTrackInfo(s);
+
+    log('Got stream. track.getSettings()=' + JSON.stringify(info.settings));
+    if (info.track?.getCapabilities) {
+      try {
+        const caps = info.track.getCapabilities();
+        log('track.getCapabilities()=' + JSON.stringify(caps));
+      } catch {}
+    }
+
+    setStatus([
+      'Camera acquired',
+      `Attempt: ${attempt.label}`,
+      `Requested: ${attempt.reqText}`,
+      `Got: ${info.fps || '?'} fps @ ${info.w || '?'}x${info.h || '?'}`,
+    ]);
+
+    // Reject if we demanded a minimum FPS and didn’t actually get it.
+    if (attempt.minAcceptFps && info.fps && info.fps < attempt.minAcceptFps) {
+      log(`Rejecting: got ${info.fps}fps < minAcceptFps ${attempt.minAcceptFps}`);
+      s.getTracks().forEach(t => t.stop());
+      return null;
+    }
+
+    return { stream: s, info };
+  }
+
+  async function getBestStream() {
+    // Note: On iPhone, 240fps often requires 720p (or a specific mode WebKit may not expose).
+    // We try strict exact first; if exact fails, we try ideal/max and still verify actual fps.
+
+    const attempts = [
+      // Strict 240
+      {
+        label: '240fps @ 1920x1080 (exact)',
+        reqText: '240fps exact, 1920x1080 exact',
+        minAcceptFps: 200,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { exact: 1920 },
+          height: { exact: 1080 },
+          frameRate: { exact: 240 }
+        }
+      },
+      {
+        label: '240fps @ 1280x720 (exact)',
+        reqText: '240fps exact, 1280x720 exact',
+        minAcceptFps: 200,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { exact: 1280 },
+          height: { exact: 720 },
+          frameRate: { exact: 240 }
+        }
+      },
+
+      // Soft 240 (still verify actual fps)
+      {
+        label: '240fps @ 1280x720 (ideal/max)',
+        reqText: '240fps ideal/max, 1280x720 ideal',
+        minAcceptFps: 180,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 240, max: 240 }
+        }
+      },
+      {
+        label: '240fps @ 1920x1080 (ideal/max)',
+        reqText: '240fps ideal/max, 1920x1080 ideal',
+        minAcceptFps: 180,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 240, max: 240 }
+        }
+      },
+
+      // Strict 120
+      {
+        label: '120fps @ 1920x1080 (exact)',
+        reqText: '120fps exact, 1920x1080 exact',
+        minAcceptFps: 100,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { exact: 1920 },
+          height: { exact: 1080 },
+          frameRate: { exact: 120 }
+        }
+      },
+      {
+        label: '120fps @ 1280x720 (exact)',
+        reqText: '120fps exact, 1280x720 exact',
+        minAcceptFps: 100,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { exact: 1280 },
+          height: { exact: 720 },
+          frameRate: { exact: 120 }
+        }
+      },
+
+      // Soft 120
+      {
+        label: '120fps @ 1280x720 (ideal/max)',
+        reqText: '120fps ideal/max, 1280x720 ideal',
+        minAcceptFps: 90,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+          frameRate: { ideal: 120, max: 120 }
+        }
+      },
+
+      // 60
+      {
+        label: '60fps @ 1920x1080 (exact)',
+        reqText: '60fps exact, 1920x1080 exact',
+        minAcceptFps: 50,
+        audio: false,
+        video: {
+          facingMode: 'environment',
+          width: { exact: 1920 },
+          height: { exact: 1080 },
+          frameRate: { exact: 60 }
+        }
+      },
+
+      // Last resort: no constraints
+      {
+        label: 'Fallback (no fps/res constraints)',
+        reqText: 'none',
+        minAcceptFps: 0,
+        audio: false,
+        video: { facingMode: 'environment' }
+      }
+    ];
+
+    let best = null; // keep best by actual fps if everything high-FPS is unavailable
+
+    for (const a of attempts) {
+      if (stopped) throw new Error('stopped');
+
+      let result = null;
+      try {
+        result = await tryGetUserMediaAttempt(a);
+      } catch (e) {
+        log('Attempt failed: ' + a.label + ' :: ' + (e?.name || e));
+        continue;
+      }
+
+      if (!result) continue;
+
+      // Accept immediately if it meets the attempt’s minAcceptFps
+      chosenAttempt = a;
+      actual = { fps: result.info.fps, w: result.info.w, h: 
